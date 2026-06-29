@@ -430,6 +430,14 @@ impl Bridge {
     /// Paused validator signatures are *silently skipped* — they are neither
     /// verified nor counted toward the quorum, and they do not cause the
     /// overall proof to fail.
+    ///
+    /// # Performance
+    ///
+    /// A one-time membership set is built from the current validator bytes before
+    /// iterating over the proofs, reducing the per-proof signer check from O(n)
+    /// (linear scan of the validator list) to O(1) (hash-set lookup). The overall
+    /// verification becomes O(m + n) instead of O(m × n) in the number of
+    /// validators `n` and proofs `m`.
     fn verify_quorum_proof(
         &self,
         new_set: &ValidatorSet,
@@ -445,14 +453,25 @@ impl Bridge {
         // exact bridge instance and purpose, preventing cross-context reuse (#1146).
         let payload = Self::quorum_proof_payload(&self.bridge_id, new_set, epoch)?;
 
+        // Build a one-time membership set of current validator public-key bytes
+        // so that the per-proof signer check is O(1) instead of O(n).
+        let validators_set: HashSet<&[u8]> = self
+            .validators
+            .validators
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+
         let mut unique_active_signers: HashSet<Vec<u8>> = HashSet::new();
         for (pk, sig) in proofs.iter() {
-            // Signer must be part of the current validator set. This applies
-            // to paused validators, too — paused keys must still be in the
-            // current set; otherwise they should have been rotated out.
-            if !self.validators.contains_pk(pk) {
+            let key_bytes = pk.to_bytes();
+
+            // O(1) membership check against the pre-built hash set.
+            if !validators_set.contains(key_bytes.as_ref()) {
                 return Err(anyhow!("proof contains signer not in current validator set"));
             }
+
+            let key_vec = key_bytes.to_vec();
 
             // Paused validators are silently skipped. They do not count
             // toward the quorum, and we do not verify their signature
@@ -460,18 +479,17 @@ impl Bridge {
             // trust weight; verifying it is wasted work, and a malformed
             // signature from a compromised-but-paused key should not bring
             // down the rest of the proof).
-            let key_bytes = pk.to_bytes().to_vec();
-            if self.paused_validators.contains(&key_bytes) {
+            if self.paused_validators.contains(&key_vec) {
                 continue;
             }
 
             // Deduplicate within the active subset.
-            if unique_active_signers.contains(&key_bytes) {
+            if unique_active_signers.contains(&key_vec) {
                 continue;
             }
 
             pk.verify(&payload, sig).map_err(|e| anyhow!(e.to_string()))?;
-            unique_active_signers.insert(key_bytes);
+            unique_active_signers.insert(key_vec);
         }
 
         if unique_active_signers.len() < self.effective_threshold() {
@@ -910,6 +928,9 @@ mod validator_pause_test;
 
 #[cfg(test)]
 mod rotation_churn_test;
+
+#[cfg(test)]
+mod quorum_perf_test;
 
 #[cfg(test)]
 mod tests {

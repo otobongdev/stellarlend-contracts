@@ -224,3 +224,54 @@ bytes being signed/verified changed. Old, un-tagged signatures no longer verify.
 `src/domain_separation_test.rs`: correct-domain accepted; wrong-bridge-id
 rejected; wrong-purpose tag rejected; legacy un-tagged signature rejected;
 instance-A proof rejected on instance B; domain constant pinned.
+
+---
+
+## O(n) → O(1) Validator Membership Lookup
+
+### Problem
+
+`verify_quorum_proof` called `ValidatorSet::contains_pk(pk)` for each proof
+entry. `contains_pk` performs a linear scan (`self.validators.iter().any(...)`)
+over the validator byte list. With `m` proof entries and `n` validators, the
+overall complexity was O(m × n). For proof sets near the full validator count
+(m ≈ n), this is O(n²) — quadratic.
+
+### Fix
+
+Build a `HashSet<&[u8]>` once from the current validator public-key bytes
+before iterating the proofs. The per-proof signer check becomes an O(1)
+hash-set lookup instead of an O(n) linear scan. The overall verification is
+now O(m + n).
+
+### Formula
+
+| Approach | Complexity | Example (n = 32, m = 32) |
+|---|---|---|
+| Linear scan (before) | O(m × n) | 32 × 32 = 1024 comparisons |
+| Hash-set lookup (after) | O(m + n) | 32 + 32 = 64 operations |
+
+### Worked example
+
+A bridge with 32 validators receives a quorum proof containing 22 signatures.
+
+- **Before:** Each of the 22 signers triggers a full scan over 32 entries
+  (up to 22 × 32 = 704 byte-vector comparisons), even though the stop-early
+  `any` short-circuits on a match. The worst-case membership check (first in
+  list) is 1 comparison; the worst-case (last or absent) is 32.
+- **After:** A 32-element hash set is built once (32 insertions). Each signer
+  check is a single hash-table lookup. Total: 32 inserts + 22 lookups = 54
+  hash operations.
+
+### Invariants preserved
+
+The quorum-counting, pause-skip, duplicate-dedup, and threshold logic are
+unchanged. Only the membership-check data structure changed. The public
+`ValidatorSet::contains_pk` method is unchanged for external callers.
+
+### Coverage
+
+`src/quorum_perf_test.rs` asserts identical accept/reject outcomes versus the
+prior logic for: full-set proof, exactly-threshold proof, below-threshold
+proof, duplicate signer (counted once), non-member signer, empty proof list,
+paused-validator skip, max-validator-set proof, and old-set replay rejection.
